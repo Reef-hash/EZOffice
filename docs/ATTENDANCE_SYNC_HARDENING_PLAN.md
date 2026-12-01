@@ -1,7 +1,7 @@
 # Attendance Sync Hardening Plan
 
-Status: **Planned (2026-12-02)** — written before any code, per the new
-"document before build" rule (CLAUDE.md §5). Update §9 (Outcome) when built.
+Status: **Built, not yet click-verified (2026-12-02)** — plan was written and committed
+before any code, per the "document before build" rule (CLAUDE.md §5.6). See §9 for the outcome.
 
 Branch: `feat/attendance-sync-hardening` (from `origin/main` at v0.9.2).
 Next migration number: **0032** (origin/main is at 0031 — do not reuse 0027–0031).
@@ -10,7 +10,9 @@ Next migration number: **0032** (origin/main is at 0031 — do not reuse 0027–
 
 ## 1. Incident that triggered this
 
-A client (build **v0.7.4**, one ZKTeco unit at 192.168.1.201, 3 employees) reported:
+A client (build **v0.9.2** — auto-updated 0.7.4 → 0.8.0 → 0.9.2 on 26–27 Oct 2026, proven by
+`main.log` updater lines and migrations 0030/0031 applied 2026-10-27 11:00; one ZKTeco unit at
+192.168.1.201, 3 employees) reported:
 
 - **30 Nov:** an employee on approved annual leave still had an attendance record.
 - **27 & 28 Nov:** the same employee had **no** records although she punched.
@@ -31,18 +33,26 @@ The client's database, WAL and `main.log` were copied (2026-12-01 ~16:00) and re
 | Between sync #17 (26 Nov 19:10) and #18 (1 Dec 10:10) the device gained ~9 records but only **1** was inserted and the other ~8 were skipped with **no error**. | `device_sync_log`: inserted+skipped = 293 → 302. 8 ≈ 4 punches × 2 days. |
 | It was not an unmapped device user. | Sync #18 `errors_json` is NULL. "Device user 1" appears only in sync #19 (1 Dec 15:57). |
 | Manual row #251 is a typo: OUT `2026-11-29 18:00`, meant `2026-10-29`. | Created 26 Nov; sits among 29 Oct backfills; still present, orphan OUT. |
-| Both employees have **zero** device punches 27 Oct – 9 Nov. | The client typed 36 manual rows on 26 Nov to cover it. Device or clock was wrong then. |
+| Both employees have **zero** device punches 27 Oct – 9 Nov, yet the device kept recording: its record total rose **141 → 228 (+87)** between the 27 Oct 11:35 and 11 Nov 12:09 syncs while only **2** rows were inserted. ≈ 2 employees × 4 punches × 10 days. | `device_sync_log` totals (inserted + skipped); the next real device punch is stamped 10 Nov 07:55. The client typed 36 manual rows on 26 Nov to cover it. |
+| So the 27/28 Nov loss is the **second episode** of the same signature (device total grows, almost nothing inserted, no error), not a one-off. | Episode 1: +87 records / 2 inserted. Episode 2: +9 records / 1 inserted (26 Nov → 1 Dec). |
+| The purge/"skip-range" theory does not explain episode 1. | No purge could have preceded the 11 Nov sync: the only delete evidence is from 26 Nov. |
 
 ### 1.2 What is NOT proven
 
-The root cause of the missing 27/28 Nov punches is **unconfirmed**. Candidates:
+The root cause is **unconfirmed**. Candidates, strongest first:
 
-1. The device never stored them.
-2. The device stored them with an older timestamp (clock was wrong at the time, later
-   fixed) — they were then dropped by the watermark filter as "already synced".
-3. A bulk purge with `skip-range` advanced the watermark past them. (Weakened: the
-   client also used "Sync from", which bypasses the watermark, and still got nothing —
-   *if* the date entered was ≤ 27 Nov. That date was not recorded anywhere.)
+1. **The device stamped those punches with a wrong (older) date** — e.g. its clock reset after a
+   power loss — and the watermark filter then dropped them as "already synced". Fits both
+   episodes, and fits the client's clock being correct *now* (it was fixed later; episode 1 ends
+   when real stamps resume on 10 Nov). **Predicts** the dropped punches carry old/odd timestamps
+   and that the new lost-punch list (§4.3) will show them.
+2. The device never stored them. Cannot explain +87 / +9 growth in the device record total.
+3. A bulk purge with `skip-range` advanced the watermark past them. Cannot explain episode 1
+   (no purge existed yet). Weakened for episode 2 as well: the client also used "Sync from"
+   and still got nothing — *if* that date was ≤ 27 Nov, which was never recorded.
+
+Note the Oct–Nov device batches also contain odd stamps (e.g. 2026-10-05T22:01 and
+2026-10-26T22:47 inserted on 27 Oct) — consistent with an unreliable device clock.
 
 The fact that we **cannot tell these apart from the database** is the real defect.
 This plan fixes that, not a specific guessed cause.
@@ -209,16 +219,74 @@ on the watermark to *not* re-pull a purged range. A correct fix needs an explici
 "ignored ranges" table instead of overloading the watermark. Decide: build that, or keep
 the watermark and rely on warning C.
 
-**F — on-leave badge.** Needs a read of Stage 9 of `attendanceProcessor.ts` to confirm what
-happens when an approved leave day also has punches, before showing anything to the user.
+**F — on-leave badge.** Partly exists already: `attendanceExceptions.ts` computes a `punch_on_leave`
+exception (Attendance → Exceptions tab). Decide whether a badge on the Logs tab is still wanted;
+read Stage 9 of `attendanceProcessor.ts` first to confirm what payroll does with leave + punches.
 
 **Pending from the client:** the date entered in "Sync from", and what the device's own
-Attendance Search shows for user 22 on 27–30 Nov. These settle §1.2 and are independent of
-this change.
+Attendance Search shows for user 22 on 27–30 Nov (and 27 Oct – 9 Nov). These settle §1.2 and
+are independent of this change. The lost-punch list shipped here should answer it after one sync
+on the client's PC.
 
 ---
 
 ## 9. Outcome
 
-_To be filled in when built: what shipped, what differed from this plan, test counts,
-what was and was not click-verified._
+### Shipped (A, B, C, D from §3)
+
+- **Migration `0032_sync_diagnostics.sql`** — nine nullable columns on `device_sync_log`. Applied cleanly to
+  a copy of the real client database (33 migrations already applied, 271 attendance rows and 19 sync
+  rows unchanged, 0 foreign-key violations); old sync rows read back as NULL.
+- **`ingestDeviceRecords()`** extracted from `syncFromDeviceEthernet()` (transport only now) so the
+  decision logic is testable without a device. Behaviour is unchanged except: skips are counted per
+  reason, `device_sync_log` stores the diagnostics, watermark-dropped punches with no matching row are
+  reported (never inserted), and the run writes an audit row atomically with the watermark update and
+  log row. An empty device response now also writes a log row (previously returned silently).
+- **`makePunchNearChecker()`** — one shared ±60 s definition of "already present", used by both dedup and
+  lost-punch detection so they cannot disagree.
+- **`auditTrail.ts`** — `recordAudit`, `resolveActingAdminId` (session → single active admin → refuse),
+  `setActingAdminId` set by `admin:login` / `admin:validateSession` and cleared by `admin:logout`.
+- **Audit rows with full snapshots** for single delete, bulk purge (incl. a purge that deletes 0 rows but
+  moves the watermark) and device sync, each written in the same transaction as the action. A failed
+  audit insert rolls the delete back (tested).
+- **Future-dated manual punches rejected** (> now + 5 min) on create and on timestamp edits.
+- **UI:** `SyncDiagnostics.tsx` on Device Settings (breakdown by reason, device total/oldest/newest, "Sync
+  from" used, lost-punch warning with the exact earliest date to re-sync from); Audit Log rows now
+  describe the action in words and open a modal with the full JSON snapshot.
+- **Fixed on the way:** Audit Log timestamps were read as local time although SQLite writes UTC, putting
+  every entry 8 h off in Malaysia (`parseAuditTimestamp`).
+
+### Differences from the plan
+
+- **Signature changes:** `deleteAttendanceLog`, `purgeAttendanceLogs` and `syncFromDeviceEthernet` now
+  require `actorAdminId`; `purgeAttendanceLogs`'s `resyncMode` lost its default (the only caller always passes it).
+- **Client version was wrong in the first draft** (said v0.7.4; it is v0.9.2) and the root-cause analysis
+  was strengthened by a second episode found in the sync totals (§1.1). Both corrected above.
+- **F (on-leave badge) is partly already built** — `punch_on_leave` exception exists.
+
+### Verification
+
+- `npm run typecheck` clean (both tsconfigs); `npm run build` clean (all bundles).
+- `npm test`: **230/230** (the 210 pre-existing plus 18 in `attendanceSyncDiagnostics.test.ts` and 2 in
+  `migration0032.test.ts`; one pre-existing test updated for the new `actorAdminId` argument). Run through
+  Electron's Node because the installed `better-sqlite3` is built for Electron's ABI.
+- A mutation check (breaking the duplicate counter) made the breakdown test fail, so the new tests do
+  detect regressions.
+
+### NOT verified
+
+- **The app was not launched and clicked through** (Device Settings diagnostics card, Audit Log modal,
+  delete/purge producing audit rows, rejected future date). Needs the standing launch confirmation.
+- Ingest was not run against a live ZKTeco device — only against synthetic device records. The
+  transport (`zkteco-js`) is unchanged.
+- The root cause of the client's missing punches is still **unconfirmed**; this change makes it
+  diagnosable on the next sync, it does not recover the lost punches.
+
+### Rollout
+
+1. Release a build containing this change to the client.
+2. Have them press **Sync Now** once with no "Sync from". Read the lost-punch list: odd/old timestamps
+   confirm the device-clock theory (§1.2 #1); an empty list with a large `beforeWatermark` count points
+   elsewhere.
+3. Do **not** run "Sync from" over 27 Oct – 4 Nov blindly: the client typed manual logs there and the device
+   punches would be inserted alongside them as duplicates (dedup only matches within ±60 s).
