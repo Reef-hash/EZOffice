@@ -57,6 +57,18 @@ EZOffice is an offline-first Electron + React desktop app: Attendance (fingerpri
    - Update the Decision Log (section 7 below) with anything a future agent would need to know — finalized schema choices, naming decisions, anything non-obvious
 4. **Never make a schema-breaking change to existing tables without flagging it explicitly** — even if no other agent is around to ask, write the tradeoff into the Decision Log before proceeding.
 5. **Commit messages follow Conventional Commits** (`feat:`, `fix:`, `refactor:`, `chore:`) and stay scoped to one logical change each — no "various fixes" commits.
+6. **Document before you build (written plan first, code second).** Any change that adds a migration, touches money/payroll/attendance data, deletes or rewrites user data, or spans more than one module gets a plan in `docs/<TOPIC>_PLAN.md` **before the first line of code**. Small, local fixes (typo, one-function bug with an obvious test) are exempt — note them in the Decision Log only. A plan must contain, in this order:
+   - **Problem / incident** — what was reported, by whom, on which build version.
+   - **Evidence, split into "proven" and "NOT proven".** Never state a guessed root cause as fact. If the cause is unconfirmed, say so and plan for diagnosability instead of a fake fix.
+   - **Design** — schema (with the migration number checked against `origin/main`, not the local branch), service/IPC/UI changes, and why alternatives were rejected.
+   - **Risks & compatibility** — what existing installs and existing rows do.
+   - **Tests required**, and **how it will be verified for real** (launch the app; `tsc` alone has missed real crashes here).
+   - **Deferred items**, each with the decision needed to unblock it, so a future agent does not have to rediscover them.
+   - **Outcome** section, left empty until built, then filled in: what shipped, what differed from the plan, test counts, what was *not* click-verified.
+
+   Build only what the plan says. If the work diverges, update the plan in the same commit. The Decision Log entry is a short summary that points at the plan — the plan holds the reasoning.
+7. **Investigate client incidents on a copy, never on the original.** Copy the database **with** its `-wal`/`-shm` files and `main.log` into a scratch folder and open it read-only. Opening a client DB in the app runs migrations and syncs against it and destroys the evidence. Before concluding anything, check which app version the client runs (`main.log` records updater versions) and read **that** version's code (`git show vX.Y.Z:path`), not the working tree.
+8. **Destructive or data-hiding behaviour must leave a trace.** Anything that deletes rows, skips/drops incoming data, or moves a sync cursor must (a) write an audit record in the same transaction, and (b) say *why* in a form an admin can read later. A bare `skipped: 12` counter is not acceptable — that is exactly what made the 2026-11 attendance incident impossible to diagnose (see `docs/ATTENDANCE_SYNC_HARDENING_PLAN.md`).
 
 ---
 
@@ -961,9 +973,18 @@ These are common failure modes for AI coding agents specifically. Watch for them
   - **Verified:** `npm run typecheck` clean, `npm run test` 210/210 (8 new in `otherDeductions.test.ts`: full deduction from net pay and recorded on the item; several entries summed; gross/PCB/statutory base unchanged; taken before the advance cap and finalize matching the draft; removable while draft and dropped on recalculation; locked once finalized; zero or blank entry refused by the database; unknown entry refused). Generated a real payslip PDF: the entry prints as its own line, `Total Deductions` RM276.90 = 8.25 + 3.30 + 12.35 + 3.00 + 250.00, and net pay RM1,423.10 = gross minus that total. Not launched in the app.
   - **Action:** a draft run needs Recalculate after entering deductions. To replace the disguised advance, set that advance's balance to 0 with Correct Balance (or delete it once settled) and enter the amount here instead. If a finalized run already took the advance, Un-finalize first.
 
+- **2026-12-02 — Planned (not yet built): attendance sync hardening, and three new development rules (§5.6–5.8).** A client on v0.7.4 reported punches missing for 27/28 Nov and a record on a leave day (30 Nov); the client had deleted rows trying to fix it, and nothing in the database could say what happened. Full incident, evidence and design are in **`docs/ATTENDANCE_SYNC_HARDENING_PLAN.md`** — read it before touching device sync, purge or audit.
+  - **Root cause is NOT confirmed** (device never stored the punches vs. back-dated timestamps dropped by the sync watermark vs. a `skip-range` purge). The defect being fixed is that the app cannot tell these apart: `device_sync_log.skipped` lumps six reasons together, the watermark drops punches silently, purge moves the watermark even when it deletes nothing, and `audit_log` only records logins.
+  - **New rules added to §5:** (6) written plan in `docs/` before code for anything touching migrations/money/attendance data/deletes; (7) investigate client incidents on a copy of the DB with its `-wal`/`-shm`, and read the **client's** version of the code, not the working tree (this investigation first read 0.6.1-era code for a 0.7.4 client); (8) anything that deletes, drops incoming data or moves a sync cursor must write an audit record in the same transaction and record *why*.
+  - **Migration numbering gotcha:** the local `main` branch was stale — `origin/main` was already at 0031. Always `git fetch` and check `origin/main`'s `electron/db/migrations/` before picking a number.
+  - **Decision to avoid a risky migration:** `audit_log.action` has a CHECK limited to create/update/delete/login/logout. Rather than recreate the table (the pattern that caused the 0.2.9/0.2.10 incidents), destructive attendance actions reuse `delete` (with `details.kind`) and sync reuses `create`. Revisit only if a genuinely new action type is needed.
+  - **Deferred, with the decision each needs:** watermark look-back window (needs an explicit "ignored ranges" mechanism so purge no longer overloads the watermark); "on leave" badge on punches (needs Stage 9 of `attendanceProcessor.ts` read first). See plan §8.
+  - Updated again when built — see the plan's Outcome section.
+
 A phase is not complete until:
 - [ ] Code follows all rules in sections 3–4 above
 - [ ] The feature has been run and manually verified, not just written
 - [ ] No `any`, no empty catches, no commented-out code left behind
 - [ ] Decision Log updated with anything non-obvious
+- [ ] A written plan existed in `docs/` before coding (§5.6) and its Outcome section is filled in
 - [ ] Relevant section of `ARCHITECTURE.md` updated if the implementation diverged from the original plan
