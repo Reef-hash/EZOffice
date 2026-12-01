@@ -17,6 +17,8 @@ import type {
   AttendanceMonthlyCalendar,
   AttendanceSummaryDay,
   DeviceSyncResult,
+  SkipBreakdown,
+  UnseenPunch,
 } from '../../src/shared/types/entities'
 import type {
   CreateAttendanceLogInput,
@@ -27,6 +29,17 @@ import type {
   UpsertLeaveEntitlementInput,
   AttendanceLogPurgeSource,
 } from '../../src/shared/types/inputs'
+import { recordAudit } from './auditTrail'
+
+/**
+ * How far ahead of "now" a manually entered punch may be dated. Covers a PC clock a few
+ * minutes ahead of the device's; anything beyond is almost certainly a typo (an admin
+ * once entered 2026-11-29 meaning 2026-10-29 and the orphan OUT sat in the data for weeks).
+ */
+const FUTURE_PUNCH_TOLERANCE_MINUTES = 5
+
+/** Max "possibly lost" punches stored in device_sync_log (the count itself is never capped). */
+const MAX_UNSEEN_PUNCHES_STORED = 20
 
 // ── Phase 6: Period Lock Guard ───────────────────────────
 
@@ -74,10 +87,25 @@ function guardClosedPeriodRange(db: Database.Database, dateFrom: string, dateTo:
  * produce timestamps. Using new Date().toISOString() would produce a UTC "Z" string,
  * which causes date-bucket errors for users in non-UTC timezones (e.g. MYT = UTC+8).
  */
-function nowLocalISO(): string {
-  const d = new Date()
+function nowLocalISO(offsetMinutes = 0): string {
+  const d = new Date(Date.now() + offsetMinutes * 60_000)
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+/**
+ * Rejects a manually entered/edited punch dated in the future. Names the value entered
+ * and today's date because the failure it guards against is a one-character typo.
+ * Compared as naive local ISO strings, the same representation the column stores.
+ */
+function assertNotFuture(timestamp: string): void {
+  const limit = nowLocalISO(FUTURE_PUNCH_TOLERANCE_MINUTES)
+  if (timestamp > limit) {
+    throw new Error(
+      `Cannot record a punch at ${timestamp}: that is in the future (now is ${nowLocalISO()}). ` +
+      'Check the date — a wrong month or day is the usual cause.',
+    )
+  }
 }
 
 /** Queries a single AttendanceLog, joining employees + shifts for display fields. */
@@ -483,6 +511,8 @@ export function createManualLog(
   db: Database.Database,
   input: CreateAttendanceLogInput,
 ): AttendanceLog {
+  assertNotFuture(input.timestamp)
+
   // Phase 6: block backfilling into a closed payroll period — same rule as
   // update/delete. Without this, manual backfill could silently bypass the lock.
   guardClosedPeriod(db, input.timestamp.slice(0, 10))
@@ -527,6 +557,10 @@ export function updateAttendanceLog(
   if (!existing) {
     throw new Error(`Attendance log with id ${id} not found`)
   }
+
+  // Only when the timestamp itself is being changed — editing the note of a row that
+  // already exists must not be blocked by its (already stored) date.
+  if (input.timestamp !== undefined) assertNotFuture(input.timestamp)
 
   // Phase 6: Block edits to logs in closed payroll periods
   guardClosedPeriod(db, existing.timestamp.slice(0, 10))
@@ -587,16 +621,26 @@ export function updateAttendanceLog(
   return queryById(db, id)!
 }
 
-export function deleteAttendanceLog(db: Database.Database, id: number): void {
+export function deleteAttendanceLog(
+  db: Database.Database,
+  id: number,
+  actorAdminId: number,
+): void {
   // Phase 6: Block deletes of logs in closed payroll periods
   const log = queryById(db, id)
   if (!log) throw new Error(`Attendance log with id ${id} not found`)
   guardClosedPeriod(db, log.timestamp.slice(0, 10))
 
-  const result = db.prepare('DELETE FROM attendance_logs WHERE id = ?').run(id)
-  if (result.changes === 0) {
-    throw new Error(`Attendance log with id ${id} not found`)
-  }
+  // The audit row (with a full snapshot of what was deleted) commits atomically with the
+  // delete: a deleted punch must stay investigable, and an audit row must never describe
+  // a delete that did not happen.
+  db.transaction(() => {
+    const result = db.prepare('DELETE FROM attendance_logs WHERE id = ?').run(id)
+    if (result.changes === 0) {
+      throw new Error(`Attendance log with id ${id} not found`)
+    }
+    recordAudit(db, actorAdminId, 'delete', 'attendance_logs', id, { kind: 'single_delete', row: log })
+  })()
 }
 
 // ── Device Sync (ZKTeco K40 Pro / V1000) ─────────────────
@@ -652,19 +696,74 @@ function parseDeviceTimestamp(raw: unknown): string | null {
 /**
  * Persists a sync run result to device_sync_log. Returns the row id.
  */
-function persistSyncLog(
-  db: Database.Database,
-  deviceIp: string,
-  startedAt: string,
-  inserted: number,
-  skipped: number,
-  errors: string[],
-): number {
+interface SyncLogRecord {
+  deviceIp: string
+  startedAt: string
+  inserted: number
+  skipped: number
+  errors: string[]
+  breakdown: SkipBreakdown
+  deviceTotal: number
+  oldestDevicePunch: string | null
+  newestDevicePunch: string | null
+  syncFromOverride: string | null
+  watermarkBefore: string | null
+  watermarkAfter: string | null
+  unseenCount: number
+  unseenSample: UnseenPunch[]
+}
+
+function persistSyncLog(db: Database.Database, rec: SyncLogRecord): number {
   const result = db.prepare(`
-    INSERT INTO device_sync_log (device_ip, started_at, inserted, skipped, errors_json)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(deviceIp, startedAt, inserted, skipped, errors.length > 0 ? JSON.stringify(errors) : null)
+    INSERT INTO device_sync_log (
+      device_ip, started_at, inserted, skipped, errors_json,
+      skip_breakdown_json, device_total, oldest_device_punch, newest_device_punch,
+      sync_from_override, watermark_before, watermark_after,
+      unseen_before_watermark_count, unseen_before_watermark_json
+    ) VALUES (
+      @deviceIp, @startedAt, @inserted, @skipped, @errorsJson,
+      @breakdownJson, @deviceTotal, @oldest, @newest,
+      @syncFromOverride, @watermarkBefore, @watermarkAfter,
+      @unseenCount, @unseenJson
+    )
+  `).run({
+    deviceIp: rec.deviceIp,
+    startedAt: rec.startedAt,
+    inserted: rec.inserted,
+    skipped: rec.skipped,
+    errorsJson: rec.errors.length > 0 ? JSON.stringify(rec.errors) : null,
+    breakdownJson: JSON.stringify(rec.breakdown),
+    deviceTotal: rec.deviceTotal,
+    oldest: rec.oldestDevicePunch,
+    newest: rec.newestDevicePunch,
+    syncFromOverride: rec.syncFromOverride,
+    watermarkBefore: rec.watermarkBefore,
+    watermarkAfter: rec.watermarkAfter,
+    unseenCount: rec.unseenCount,
+    unseenJson: rec.unseenSample.length > 0 ? JSON.stringify(rec.unseenSample) : null,
+  })
   return result.lastInsertRowid as number
+}
+
+/**
+ * Returns a checker for "does this employee already have a punch within ±60 s of this
+ * timestamp" — type-independent, because a physical punch is unique in time whatever we
+ * labelled it. The ±60 s window absorbs a manual entry and the device capturing the same
+ * moment a few seconds apart. Shared by the sync's dedup and the lost-punch detection so
+ * the two can never disagree about what "already present" means.
+ */
+function makePunchNearChecker(db: Database.Database): (employeeId: number, timestamp: string) => boolean {
+  const stmt = db.prepare(`
+    SELECT COUNT(*) AS cnt FROM attendance_logs
+    WHERE employee_id = @employeeId
+      AND timestamp >= @tsMin AND timestamp <= @tsMax
+  `)
+  return (employeeId, timestamp) => {
+    const pMs = new Date(timestamp).getTime()
+    const tsMin = parseDeviceTimestamp(new Date(pMs - 60000).toString())!
+    const tsMax = parseDeviceTimestamp(new Date(pMs + 60000).toString())!
+    return (stmt.get({ employeeId, tsMin, tsMax }) as { cnt: number }).cnt > 0
+  }
 }
 
 /**
@@ -690,11 +789,7 @@ export function assignDevicePunchTypes(
   db: Database.Database,
   punches: Array<{ employeeId: number; timestamp: string }>,
 ): { typed: Array<{ employeeId: number; timestamp: string; type: 'in' | 'out' }>; duplicates: number } {
-  const dedupStmt = db.prepare(`
-    SELECT COUNT(*) AS cnt FROM attendance_logs
-    WHERE employee_id = @employeeId
-      AND timestamp >= @tsMin AND timestamp <= @tsMax
-  `)
+  const hasPunchNear = makePunchNearChecker(db)
   const dayLogsStmt = db.prepare(`
     SELECT timestamp, type FROM attendance_logs
     WHERE employee_id = ? AND timestamp >= ? AND timestamp <= ?
@@ -703,11 +798,7 @@ export function assignDevicePunchTypes(
   let duplicates = 0
   const byEmployeeDay = new Map<string, { employeeId: number; day: string; timestamps: string[] }>()
   for (const p of punches) {
-    const pMs = new Date(p.timestamp).getTime()
-    const tsMin = parseDeviceTimestamp(new Date(pMs - 60000).toString())!
-    const tsMax = parseDeviceTimestamp(new Date(pMs + 60000).toString())!
-    const dup = dedupStmt.get({ employeeId: p.employeeId, tsMin, tsMax }) as { cnt: number }
-    if (dup.cnt > 0) { duplicates++; continue }
+    if (hasPunchNear(p.employeeId, p.timestamp)) { duplicates++; continue }
 
     const day = p.timestamp.slice(0, 10) // YYYY-MM-DD
     const key = `${p.employeeId}:${day}`
@@ -744,46 +835,281 @@ export function assignDevicePunchTypes(
   return { typed, duplicates }
 }
 
+/** Everything `ingestDeviceRecords` needs besides the raw records themselves. */
+export interface DeviceIngestContext {
+  deviceIp: string
+  startedAt: string
+  /** device_last_synced_at as stored when the run started */
+  storedWatermark: string | null
+  /** admin-supplied "Sync from" cutoff for this run only; bypasses the stored watermark */
+  syncFromOverride: string | null
+  debounceMinutes: number
+  actorAdminId: number
+}
+
 /**
- * Pulls attendance logs from a ZKTeco device and inserts new ones into the DB.
+ * Turns raw device records into attendance_logs rows and a fully explained sync log.
+ * Split from the transport (`syncFromDeviceEthernet`) so it can be tested without a
+ * physical device — the zkteco-js socket is not mockable cheaply.
  *
  * Flow (per DEVICE_SYNC_AUDIT.md Flow 2):
- *  a. Pull all logs; drop any older than the watermark (H1 optimisation).
+ *  a. Parse each record; drop any at/before the cutoff (H1 watermark optimisation).
+ *     Dropped punches that have no matching row are reported as possibly lost.
  *  b. Map device user_id → employee via device_user_id; collect unmapped users.
  *  c. Debounce: collapse same-employee punches < punch_debounce_minutes apart (keep first).
  *  d. Dedup: skip if a punch exists for (employee, timestamp ±60 s) — type-independent.
  *  e. Per-day type assignment against the day's existing logs (assignDevicePunchTypes).
  *  f. Insert with source='device', device_id=deviceIp; snapshot shift + status.
- *  g. Update watermark; persist sync log.
+ *  g. Update watermark; persist the sync log and its audit row together.
+ *
+ * Every skipped punch is counted under exactly one reason in `skipBreakdown`; the
+ * reasons sum to `skipped`. That is the point: a bare skipped counter made a real
+ * missing-punch incident impossible to diagnose afterwards.
+ */
+export function ingestDeviceRecords(
+  db: Database.Database,
+  rawLogs: unknown[],
+  ctx: DeviceIngestContext,
+): DeviceSyncResult {
+  const errors: string[] = []
+  const breakdown: SkipBreakdown = {
+    beforeWatermark: 0,
+    noUserId: 0,
+    unparseable: 0,
+    unmapped: 0,
+    debounced: 0,
+    duplicate: 0,
+  }
+  const cutoff = ctx.syncFromOverride ?? ctx.storedWatermark
+  let inserted = 0
+  let oldestDevicePunch: string | null = null
+  let newestDevicePunch: string | null = null
+
+  // ── a. Parse + timestamp-validate + watermark filter ───────────────────────
+  type RawPunch = { deviceUserId: number; timestamp: string }
+  const parsed: RawPunch[] = []
+  const droppedByWatermark: RawPunch[] = []
+  for (const log of rawLogs) {
+    const rec = log as Record<string, unknown>
+    const deviceUserId = rec.user_id ?? rec.employeeId
+    if (deviceUserId == null) { breakdown.noUserId++; continue }
+
+    const rawTimestamp = rec.record_time ?? rec.punch_time
+    const timestamp = parseDeviceTimestamp(rawTimestamp) // M4
+    if (!timestamp) {
+      errors.push(`Skipped: Could not parse timestamp '${String(rawTimestamp)}' for device user ${String(deviceUserId)}`)
+      breakdown.unparseable++
+      continue
+    }
+
+    if (oldestDevicePunch === null || timestamp < oldestDevicePunch) oldestDevicePunch = timestamp
+    if (newestDevicePunch === null || timestamp > newestDevicePunch) newestDevicePunch = timestamp
+
+    // H1 watermark: skip logs at or before the cutoff (optimisation — assumes they were
+    // synced already). That assumption is checked below rather than trusted blindly.
+    if (cutoff && timestamp <= cutoff) {
+      breakdown.beforeWatermark++
+      droppedByWatermark.push({ deviceUserId: Number(deviceUserId), timestamp })
+      continue
+    }
+
+    // D2: device `state` field intentionally discarded
+    parsed.push({ deviceUserId: Number(deviceUserId), timestamp })
+  }
+
+  // ── b. Map device user_id → employee; collect unmapped (deduplicated) ──────
+  const employeeLookupStmt = db.prepare('SELECT id FROM employees WHERE device_user_id = ?')
+  const unmappedUserIds = new Set<number>()
+
+  type MappedPunch = { employeeId: number; timestamp: string }
+  const mapped: MappedPunch[] = []
+  for (const punch of parsed) {
+    const empRow = employeeLookupStmt.get(punch.deviceUserId) as { id: number } | undefined
+    if (!empRow) {
+      unmappedUserIds.add(punch.deviceUserId)
+      breakdown.unmapped++
+      continue
+    }
+    mapped.push({ employeeId: empRow.id, timestamp: punch.timestamp })
+  }
+  // One error message per unmapped user (not one per punch)
+  for (const uid of unmappedUserIds) {
+    errors.push(`Device user ${uid}: punches skipped — set the employee's device_user_id in Master Data to map them`)
+  }
+
+  // ── Lost-punch detection: watermark-dropped punches with no matching row ───
+  // A punch can sit at/before the watermark yet never have been stored (device clock was
+  // wrong when it was made, or a purge moved the watermark past it). Nothing is inserted
+  // here — recovery stays a deliberate admin action ("Sync from") — but the admin is told.
+  const hasPunchNear = makePunchNearChecker(db)
+  const unseen: UnseenPunch[] = []
+  for (const punch of droppedByWatermark) {
+    const empRow = employeeLookupStmt.get(punch.deviceUserId) as { id: number } | undefined
+    if (!empRow) continue // unmapped users are a mapping problem, reported separately
+    if (!hasPunchNear(empRow.id, punch.timestamp)) {
+      unseen.push({ employeeId: empRow.id, timestamp: punch.timestamp })
+    }
+  }
+  unseen.sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+
+  // ── c. Debounce: per employee, collapse punches < debounceMinutes apart ────
+  const byEmployee = new Map<number, string[]>()
+  for (const p of mapped) {
+    const arr = byEmployee.get(p.employeeId) ?? []
+    arr.push(p.timestamp)
+    byEmployee.set(p.employeeId, arr)
+  }
+  // Sort each employee's punches chronologically, then apply debounce
+  type DebouncedPunch = { employeeId: number; timestamp: string }
+  const debounced: DebouncedPunch[] = []
+  const debounceMs = ctx.debounceMinutes * 60 * 1000
+
+  for (const [employeeId, timestamps] of byEmployee) {
+    timestamps.sort()
+    let prevTime = -Infinity
+    for (const ts of timestamps) {
+      const t = new Date(ts).getTime()
+      if (t - prevTime >= debounceMs) {
+        debounced.push({ employeeId, timestamp: ts })
+        prevTime = t
+      } else {
+        breakdown.debounced++ // bounce/double-tap
+      }
+    }
+  }
+
+  // ── d+e+f. Dedup + per-day type assignment against EXISTING logs, then insert ─
+  // See assignDevicePunchTypes() — types are derived from the full day
+  // timeline (manual + previously synced + this batch), not this batch alone.
+  const insertStmt = db.prepare(`
+    INSERT INTO attendance_logs
+      (employee_id, type, timestamp, source, device_id, shift_id, status, created_at, updated_at)
+    VALUES
+      (@employee_id, @type, @timestamp, 'device', @device_id, @shift_id, @status, @now, @now)
+  `)
+
+  let newestInsertedTimestamp: string | null = null
+
+  db.transaction(() => {
+    const { typed, duplicates } = assignDevicePunchTypes(db, debounced)
+    breakdown.duplicate += duplicates
+    for (const p of typed) {
+      const shift = getEmployeeShift(db, p.employeeId)
+
+      // Status is always computed from the punch's own timestamp vs. the employee's
+      // shift + grace period — same rule clockIn()/createManualLog() use, regardless
+      // of how many days ago the sync catches up on. There used to be a blanket
+      // "punch date < today → force on-time" exemption here (M2), reasoned as
+      // protection against a drifted device clock corrupting the late report. In
+      // practice this was strictly worse: a same-day sync computed the real status,
+      // but any sync delayed by even one calendar day (routine — device syncs are
+      // manual/on-interval, not real-time, see the 2026-07-08 device sync entries)
+      // silently downgraded every genuinely-late historical punch to 'on-time',
+      // systematically under-reporting lateness. Real device-clock drift is a rare,
+      // detectable condition — it already has a dedicated check (Test Connection's
+      // clock-drift warning, M5, attendanceDevice.ts) that surfaces it to the admin
+      // directly; it should not be papered over here by assuming every backlog sync
+      // implies a bad clock.
+      const status: 'on-time' | 'late' =
+        p.type === 'in'
+          ? computeClockInStatus(db, shift, p.timestamp)
+          : 'on-time'
+
+      const now = new Date().toISOString()
+      insertStmt.run({
+        employee_id: p.employeeId,
+        type: p.type,
+        timestamp: p.timestamp,
+        device_id: ctx.deviceIp, // M3: stamp with device IP (serial available after H3)
+        shift_id: shift?.id ?? null,
+        status,
+        now,
+      })
+
+      if (newestInsertedTimestamp === null || p.timestamp > newestInsertedTimestamp) {
+        newestInsertedTimestamp = p.timestamp
+      }
+      inserted++
+    }
+  })()
+
+  const skipped =
+    breakdown.beforeWatermark + breakdown.noUserId + breakdown.unparseable +
+    breakdown.unmapped + breakdown.debounced + breakdown.duplicate
+
+  // ── g. Advance watermark (H1), persist the log and its audit row atomically ─
+  // Only advance if there were no unmapped users — we must be able to re-fetch
+  // their punches on the next sync after the admin maps them.
+  const logId = db.transaction(() => {
+    if (unmappedUserIds.size === 0 && newestInsertedTimestamp !== null) {
+      db.prepare(
+        'UPDATE payroll_settings SET device_last_synced_at = ? WHERE id = 1',
+      ).run(newestInsertedTimestamp)
+    }
+
+    const id = persistSyncLog(db, {
+      deviceIp: ctx.deviceIp,
+      startedAt: ctx.startedAt,
+      inserted,
+      skipped,
+      errors,
+      breakdown,
+      deviceTotal: rawLogs.length,
+      oldestDevicePunch,
+      newestDevicePunch,
+      syncFromOverride: ctx.syncFromOverride,
+      watermarkBefore: ctx.storedWatermark,
+      watermarkAfter: getDeviceSyncSettings(db).lastSyncedAt,
+      unseenCount: unseen.length,
+      unseenSample: unseen.slice(0, MAX_UNSEEN_PUNCHES_STORED),
+    })
+
+    recordAudit(db, ctx.actorAdminId, 'create', 'device_sync_log', id, {
+      kind: 'device_sync',
+      syncFromOverride: ctx.syncFromOverride,
+      inserted,
+      skipped,
+      skipBreakdown: breakdown,
+      unseenBeforeWatermarkCount: unseen.length,
+    })
+    return id
+  })()
+
+  return {
+    inserted,
+    skipped,
+    errors,
+    syncLogId: logId,
+    completedAt: nowLocalISO(),
+    skipBreakdown: breakdown,
+    unseenBeforeWatermarkCount: unseen.length,
+  }
+}
+
+/**
+ * Pulls attendance logs from a ZKTeco device and hands them to `ingestDeviceRecords`.
+ * This function is only the transport; all decisions live in the ingest step.
  *
  * `syncFromOverride` (optional): admin-supplied "sync from" cutoff for this run
  * only (e.g. re-pulling a range after fixing an employee mapping or resolving a
  * conflicting log). Does not persist — the watermark still advances afterward
- * based on whatever this run actually inserts, same as an unoverridden sync.
+ * based on whatever this run actually inserts, same as an unoverridden sync. The
+ * override is recorded on the sync log so a later investigation can see it was used.
  */
 export async function syncFromDeviceEthernet(
   db: Database.Database,
   deviceIp: string,
   devicePort: number,
-  syncFromOverride?: string | null,
+  syncFromOverride: string | null,
+  actorAdminId: number,
 ): Promise<DeviceSyncResult> {
   const startedAt = nowLocalISO()
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let device: any // zkteco-js types are loose; type boundary isolated here
-  const errors: string[] = []
-  let inserted = 0
-  let skipped = 0
-
   const { debounceMinutes, lastSyncedAt: storedWatermark } = getDeviceSyncSettings(db)
-  // One-off admin override (e.g. "resync from this date") — used for this run only.
-  // The stored watermark is untouched here; it advances normally below based on
-  // whatever actually gets inserted, same as an unoverridden run.
-  const lastSyncedAt = syncFromOverride ?? storedWatermark
 
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const Zkteco = require('zkteco-js')
-    device = new Zkteco(deviceIp, devicePort, 5200, 5000)
+    const device = new Zkteco(deviceIp, devicePort, 5200, 5000) // zkteco-js is untyped; require() boundary keeps it isolated
 
     await device.createSocket()
     const response = await device.getAttendances()
@@ -791,146 +1117,14 @@ export async function syncFromDeviceEthernet(
 
     // zkteco-js getAttendances() returns { data: records }
     const rawLogs: unknown[] = Array.isArray(response) ? response : (response?.data ?? [])
-    if (!Array.isArray(rawLogs) || rawLogs.length === 0) {
-      const logId = persistSyncLog(db, deviceIp, startedAt, 0, 0, [])
-      return { inserted: 0, skipped: 0, errors: [], syncLogId: logId, completedAt: nowLocalISO() }
-    }
-
-    // ── a. Parse + timestamp-validate + watermark filter ─────────────────────
-    type RawPunch = { deviceUserId: number; timestamp: string }
-    const parsed: RawPunch[] = []
-    for (const log of rawLogs) {
-      const rec = log as Record<string, unknown>
-      const deviceUserId = rec.user_id ?? rec.employeeId
-      if (deviceUserId == null) { skipped++; continue }
-
-      const rawTimestamp = rec.record_time ?? rec.punch_time
-      const timestamp = parseDeviceTimestamp(rawTimestamp) // M4
-      if (!timestamp) {
-        errors.push(`Skipped: Could not parse timestamp '${String(rawTimestamp)}' for device user ${String(deviceUserId)}`)
-        skipped++
-        continue
-      }
-
-      // H1 watermark: skip logs at or before the last synced timestamp (optimisation)
-      if (lastSyncedAt && timestamp <= lastSyncedAt) { skipped++; continue }
-
-      // D2: device `state` field intentionally discarded
-      parsed.push({ deviceUserId: Number(deviceUserId), timestamp })
-    }
-
-    // ── b. Map device user_id → employee; collect unmapped (deduplicated) ────
-    const employeeLookupStmt = db.prepare('SELECT id FROM employees WHERE device_user_id = ?')
-    const unmappedUserIds = new Set<number>()
-
-    type MappedPunch = { employeeId: number; timestamp: string }
-    const mapped: MappedPunch[] = []
-    for (const punch of parsed) {
-      const empRow = employeeLookupStmt.get(punch.deviceUserId) as { id: number } | undefined
-      if (!empRow) {
-        unmappedUserIds.add(punch.deviceUserId)
-        skipped++
-        continue
-      }
-      mapped.push({ employeeId: empRow.id, timestamp: punch.timestamp })
-    }
-    // One error message per unmapped user (not one per punch)
-    for (const uid of unmappedUserIds) {
-      errors.push(`Device user ${uid}: punches skipped — set the employee's device_user_id in Master Data to map them`)
-    }
-
-    // ── c. Debounce: per employee, collapse punches < debounceMinutes apart ──
-    const byEmployee = new Map<number, string[]>()
-    for (const p of mapped) {
-      const arr = byEmployee.get(p.employeeId) ?? []
-      arr.push(p.timestamp)
-      byEmployee.set(p.employeeId, arr)
-    }
-    // Sort each employee's punches chronologically, then apply debounce
-    type DebouncedPunch = { employeeId: number; timestamp: string }
-    const debounced: DebouncedPunch[] = []
-    const debounceMs = debounceMinutes * 60 * 1000
-
-    for (const [employeeId, timestamps] of byEmployee) {
-      timestamps.sort()
-      let prevTime = -Infinity
-      for (const ts of timestamps) {
-        const t = new Date(ts).getTime()
-        if (t - prevTime >= debounceMs) {
-          debounced.push({ employeeId, timestamp: ts })
-          prevTime = t
-        } else {
-          skipped++ // debounced away (bounce/double-tap)
-        }
-      }
-    }
-
-    // ── d+e. Dedup + per-day type assignment against EXISTING logs ───────────
-    // See assignDevicePunchTypes() — types are derived from the full day
-    // timeline (manual + previously synced + this batch), not this batch alone.
-    const insertStmt = db.prepare(`
-      INSERT INTO attendance_logs
-        (employee_id, type, timestamp, source, device_id, shift_id, status, created_at, updated_at)
-      VALUES
-        (@employee_id, @type, @timestamp, 'device', @device_id, @shift_id, @status, @now, @now)
-    `)
-
-    let newestInsertedTimestamp: string | null = null
-
-    db.transaction(() => {
-      const { typed, duplicates } = assignDevicePunchTypes(db, debounced)
-      skipped += duplicates
-      for (const p of typed) {
-        const shift = getEmployeeShift(db, p.employeeId)
-
-        // Status is always computed from the punch's own timestamp vs. the employee's
-        // shift + grace period — same rule clockIn()/createManualLog() use, regardless
-        // of how many days ago the sync catches up on. There used to be a blanket
-        // "punch date < today → force on-time" exemption here (M2), reasoned as
-        // protection against a drifted device clock corrupting the late report. In
-        // practice this was strictly worse: a same-day sync computed the real status,
-        // but any sync delayed by even one calendar day (routine — device syncs are
-        // manual/on-interval, not real-time, see the 2026-07-08 device sync entries)
-        // silently downgraded every genuinely-late historical punch to 'on-time',
-        // systematically under-reporting lateness. Real device-clock drift is a rare,
-        // detectable condition — it already has a dedicated check (Test Connection's
-        // clock-drift warning, M5, attendanceDevice.ts) that surfaces it to the admin
-        // directly; it should not be papered over here by assuming every backlog sync
-        // implies a bad clock.
-        const status: 'on-time' | 'late' =
-          p.type === 'in'
-            ? computeClockInStatus(db, shift, p.timestamp)
-            : 'on-time'
-
-        const now = new Date().toISOString()
-        insertStmt.run({
-          employee_id: p.employeeId,
-          type: p.type,
-          timestamp: p.timestamp,
-          device_id: deviceIp, // M3: stamp with device IP (serial available after H3)
-          shift_id: shift?.id ?? null,
-          status,
-          now,
-        })
-
-        if (newestInsertedTimestamp === null || p.timestamp > newestInsertedTimestamp) {
-          newestInsertedTimestamp = p.timestamp
-        }
-        inserted++
-      }
-    })()
-
-    // ── g. Advance watermark (H1) ─────────────────────────────────────────────
-    // Only advance if there were no unmapped users — we must be able to re-fetch
-    // their punches on the next sync after the admin maps them.
-    if (unmappedUserIds.size === 0 && newestInsertedTimestamp !== null) {
-      db.prepare(
-        'UPDATE payroll_settings SET device_last_synced_at = ? WHERE id = 1',
-      ).run(newestInsertedTimestamp)
-    }
-
-    const logId = persistSyncLog(db, deviceIp, startedAt, inserted, skipped, errors)
-    return { inserted, skipped, errors, syncLogId: logId, completedAt: nowLocalISO() }
+    return ingestDeviceRecords(db, Array.isArray(rawLogs) ? rawLogs : [], {
+      deviceIp,
+      startedAt,
+      storedWatermark,
+      syncFromOverride,
+      debounceMinutes,
+      actorAdminId,
+    })
   } catch (err) {
     throw new Error(`Device sync failed: ${String(err)}`)
   }
@@ -1130,7 +1324,8 @@ export function purgeAttendanceLogs(
   dateFrom: string,
   dateTo: string,
   source: AttendanceLogPurgeSource,
-  resyncMode: 'skip-range' | 'full' = 'skip-range',
+  resyncMode: 'skip-range' | 'full',
+  actorAdminId: number,
 ): { deleted: number } {
   if (dateFrom > dateTo) {
     throw new Error('dateFrom must not be after dateTo')
@@ -1139,6 +1334,17 @@ export function purgeAttendanceLogs(
 
   return db.transaction(() => {
     const sourceClause = source === 'all' ? '' : 'AND source = @source'
+    const watermarkBefore = getDeviceSyncSettings(db).lastSyncedAt
+
+    // Snapshot first: after the DELETE these rows are unrecoverable, and the audit row is
+    // the only way anyone can later see what a purge removed.
+    const rowsToDelete = db.prepare(`
+      SELECT * FROM attendance_logs
+      WHERE date(timestamp) >= @dateFrom AND date(timestamp) <= @dateTo
+      ${sourceClause}
+      ORDER BY timestamp, id
+    `).all({ dateFrom, dateTo, source })
+
     const result = db.prepare(`
       DELETE FROM attendance_logs
       WHERE date(timestamp) >= @dateFrom AND date(timestamp) <= @dateTo
@@ -1163,6 +1369,20 @@ export function purgeAttendanceLogs(
         `).run({ skipUntil })
       }
     }
+
+    // Recorded even when 0 rows were deleted: 'skip-range' moves the sync watermark
+    // regardless, which is a data-hiding side effect that must be visible afterwards.
+    recordAudit(db, actorAdminId, 'delete', 'attendance_logs', null, {
+      kind: 'bulk_purge',
+      dateFrom,
+      dateTo,
+      source,
+      resyncMode,
+      deleted: result.changes,
+      watermarkBefore,
+      watermarkAfter: getDeviceSyncSettings(db).lastSyncedAt,
+      rows: rowsToDelete,
+    })
 
     return { deleted: result.changes }
   })()

@@ -4,6 +4,7 @@
 import { ipcMain } from 'electron'
 import type Database from 'better-sqlite3'
 import * as adminService from '../services/admin'
+import { setActingAdminId } from '../services/auditTrail'
 
 export function registerAdminHandlers(db: Database.Database): void {
   /**
@@ -48,6 +49,8 @@ export function registerAdminHandlers(db: Database.Database): void {
         throw new Error(result.error || 'Authentication failed')
       }
 
+      // Remember who is acting so destructive attendance actions can be attributed (audit trail).
+      setActingAdminId(result.adminId ?? null)
       return { success: true, adminId: result.adminId }
     } catch (err) {
       throw new Error(`Login failed: ${String(err)}`)
@@ -60,6 +63,7 @@ export function registerAdminHandlers(db: Database.Database): void {
   ipcMain.handle('admin:logout', async (_event, adminId: number) => {
     try {
       adminService.logLogout(db, adminId)
+      setActingAdminId(null)
       return { success: true }
     } catch (err) {
       throw new Error(`Failed to log logout: ${String(err)}`)
@@ -119,7 +123,10 @@ export function registerAdminHandlers(db: Database.Database): void {
         return { valid: false }
       }
       const admin = adminService.getAdminUserById(db, adminId)
-      return { valid: !!admin && admin.active === 1 }
+      const valid = !!admin && admin.active === 1
+      // A restored "Remember me" session never passes through admin:login, so register it here.
+      if (valid) setActingAdminId(adminId)
+      return { valid }
     } catch (err) {
       throw new Error(`Failed to validate session: ${String(err)}`)
     }

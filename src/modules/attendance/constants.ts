@@ -15,6 +15,7 @@ import {
   type LeaveStatus,
   type ExceptionType,
   type ExceptionStatus,
+  type SkipBreakdown,
 } from '@/shared/types/entities'
 
 export { ATTENDANCE_TYPE, ATTENDANCE_SOURCE, ATTENDANCE_STATUS, LEAVE_TYPE, LEAVE_STATUS, EXCEPTION_TYPE, EXCEPTION_STATUS }
@@ -91,4 +92,15 @@ export const EXCEPTION_STATUS_LABEL: Record<ExceptionStatus, string> = {
   [EXCEPTION_STATUS.OPEN]: 'Open',
   [EXCEPTION_STATUS.RESOLVED]: 'Resolved',
   [EXCEPTION_STATUS.DISMISSED]: 'Dismissed',
+}
+
+// Device sync diagnostics — why a punch was skipped (docs/ATTENDANCE_SYNC_HARDENING_PLAN.md).
+// Order is the order the reasons are shown to the admin.
+export const SKIP_REASON_LABEL: Record<keyof SkipBreakdown, string> = {
+  beforeWatermark: 'Older than the sync cut-off (assumed already synced)',
+  duplicate: 'Already in the system (same employee within 60 s)',
+  debounced: 'Double-tap (within the debounce window)',
+  unmapped: 'Device user not mapped to an employee',
+  noUserId: 'Device record had no user ID',
+  unparseable: 'Device timestamp could not be read',
 }

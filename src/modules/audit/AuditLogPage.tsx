@@ -6,12 +6,15 @@ import type { ChangeEvent } from 'react'
 import { Table } from '@/shared/components/Table'
 import { PageHeader } from '@/shared/components/PageHeader'
 import { Select } from '@/shared/components/Input'
+import { Modal } from '@/shared/components/Modal'
+import { Button } from '@/shared/components/Button'
 import { useIpcQuery } from '@/shared/hooks/useIpcQuery'
 import type { Column } from '@/shared/components/Table'
 import type { AuditEntry } from '@/shared/types/api'
 
 import { StatusBadge } from '@/shared/components/StatusBadge'
 import { AUDIT_ACTION_TONE } from './constants'
+import { describeAudit, formatAuditDetails, parseAuditTimestamp } from './describeAudit'
 
 const ACTIONS: Array<{ value: string; label: string }> = [
   { value: '', label: 'All Actions' },
@@ -33,7 +36,7 @@ const columns: Column<AuditEntry>[] = [
   {
     key: 'timestamp',
     header: 'Timestamp',
-    accessor: (r) => new Date(r.timestamp).toLocaleString(),
+    accessor: (r) => parseAuditTimestamp(r.timestamp).toLocaleString(),
     sortable: true,
     sortValue: (r) => r.timestamp,
     width: '150px',
@@ -69,15 +72,7 @@ const columns: Column<AuditEntry>[] = [
   {
     key: 'details',
     header: 'Details',
-    accessor: (r) => {
-      if (!r.details) return '—'
-      try {
-        const details = JSON.parse(r.details)
-        return <span className="text-xs text-neutral-600">{JSON.stringify(details).substring(0, 50)}...</span>
-      } catch {
-        return <span className="text-xs text-neutral-600">{r.details.substring(0, 50)}...</span>
-      }
-    },
+    accessor: (r) => <span className="text-xs text-neutral-600">{describeAudit(r)}</span>,
     sortable: false,
   },
 ]
@@ -85,6 +80,7 @@ const columns: Column<AuditEntry>[] = [
 export function AuditLogPage() {
   const [selectedAction, setSelectedAction] = useState('')
   const [selectedTimeframe, setSelectedTimeframe] = useState('0')
+  const [openEntry, setOpenEntry] = useState<AuditEntry | null>(null)
 
   const filters = useMemo(
     () => ({
@@ -133,11 +129,29 @@ export function AuditLogPage() {
         data={logs}
         rowKey={(r) => String(r.id)}
         isLoading={isLoading}
+        onRowClick={(row) => setOpenEntry(row)}
         emptyState={{
           title: 'No audit entries found',
           description: 'No activity matches the current filters.',
         }}
       />
+
+      <Modal
+        isOpen={openEntry !== null}
+        onClose={() => setOpenEntry(null)}
+        title={openEntry ? `Audit entry #${openEntry.id}` : 'Audit entry'}
+        size="lg"
+        footer={<Button variant="secondary" onClick={() => setOpenEntry(null)}>Close</Button>}
+      >
+        {openEntry && (
+          <div className="space-y-2">
+            <p className="text-sm text-neutral-700">{describeAudit(openEntry)}</p>
+            <pre className="max-h-96 overflow-auto rounded-md bg-neutral-100 p-3 text-xs text-neutral-800">
+              {formatAuditDetails(openEntry.details) || 'No details recorded.'}
+            </pre>
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }

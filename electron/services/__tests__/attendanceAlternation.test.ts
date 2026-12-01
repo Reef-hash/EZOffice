@@ -21,6 +21,8 @@ function makeDb(): Database.Database {
   const db = new Database(':memory:')
   db.pragma('foreign_keys = ON')
   runMigrations(db, path.resolve(process.cwd(), 'electron/db/migrations'))
+  // deleteAttendanceLog writes an audit row attributed to an admin (FK to admin_users).
+  db.prepare(`INSERT INTO admin_users (id, username, password_hash) VALUES (1, 'admin', 'x')`).run()
   db.prepare(`INSERT INTO departments (id, name) VALUES (1, 'Ops')`).run()
   db.prepare(`
     INSERT INTO employees (id, employee_code, name, ic_number, department_id, status, date_joined, device_user_id)
@@ -131,6 +133,6 @@ describe('manual backfill against pre-existing later (device-synced) data', () =
       updateAttendanceLog(db, movable.id, { timestamp: '2026-07-05T08:00:00' }),
     ).toThrow(/closed payroll period/)
 
-    deleteAttendanceLog(db, movable.id)
+    deleteAttendanceLog(db, movable.id, 1)
   })
 })

@@ -799,6 +799,32 @@ export interface CompanySettings {
 
 // ── Sync overhaul types (DEVICE_SYNC_AUDIT.md 2026-07-08) ────────────────────
 
+/**
+ * Why device punches were skipped in one sync run. The sum equals the run's
+ * `skipped` count. Kept as separate reasons because one lumped number made a real
+ * incident impossible to diagnose (docs/ATTENDANCE_SYNC_HARDENING_PLAN.md).
+ */
+export interface SkipBreakdown {
+  /** timestamp <= the watermark (or the "Sync from" cutoff) — assumed already synced */
+  beforeWatermark: number
+  /** device record carried no user id */
+  noUserId: number
+  /** device timestamp could not be parsed */
+  unparseable: number
+  /** device user is not mapped to an employee (device_user_id) */
+  unmapped: number
+  /** collapsed as a double-tap within punch_debounce_minutes */
+  debounced: number
+  /** a punch for that employee already exists within ±60 s */
+  duplicate: number
+}
+
+/** A punch the watermark dropped although no matching row exists — a possibly lost punch. */
+export interface UnseenPunch {
+  employeeId: number
+  timestamp: string
+}
+
 /** One row from device_sync_log table — persists sync results for admin review. */
 export interface DeviceSyncLog {
   id: number
@@ -808,6 +834,16 @@ export interface DeviceSyncLog {
   skipped: number
   errors_json: string | null // JSON array of error strings
   created_at: string
+  // Diagnostics (migration 0032). NULL on rows written before it existed.
+  skip_breakdown_json: string | null // JSON of SkipBreakdown
+  device_total: number | null
+  oldest_device_punch: string | null
+  newest_device_punch: string | null
+  sync_from_override: string | null
+  watermark_before: string | null
+  watermark_after: string | null
+  unseen_before_watermark_count: number | null
+  unseen_before_watermark_json: string | null // JSON of UnseenPunch[] (capped)
 }
 
 /** Extended sync result returned from IPC — includes the log row id. */
@@ -817,6 +853,8 @@ export interface DeviceSyncResult {
   errors: string[]
   syncLogId: number | null
   completedAt: string
+  skipBreakdown: SkipBreakdown
+  unseenBeforeWatermarkCount: number
 }
 
 /** Result of recomputeDeviceLogStatuses (M2 late-status fix) and retypeDeviceLogs (IN/OUT repair). */

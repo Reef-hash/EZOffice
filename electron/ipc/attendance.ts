@@ -33,6 +33,7 @@ import {
   retypeDeviceLogsSchema,
 } from '../../src/shared/types/inputs'
 import * as attendanceService from '../services/attendance'
+import { resolveActingAdminId } from '../services/auditTrail'
 import * as exceptionService from '../services/attendanceExceptions'
 import * as deviceService from '../services/attendanceDevice'
 import * as processingService from '../services/attendanceProcessor'
@@ -114,7 +115,7 @@ export function registerAttendanceHandlers(db: Database.Database): void {
 
   ipcMain.handle('attendance:delete', async (_event, id: number) => {
     try {
-      return attendanceService.deleteAttendanceLog(db, id)
+      return attendanceService.deleteAttendanceLog(db, id, resolveActingAdminId(db))
     } catch (err) {
       throw new Error(`Failed to delete attendance log ${id}: ${String(err)}`)
     }
@@ -362,7 +363,7 @@ export function registerAttendanceHandlers(db: Database.Database): void {
 
       const port = settings.device_port || 4370
       const syncFromOverride = input.syncFrom ? `${input.syncFrom}T00:00:00` : null
-      return await attendanceService.syncFromDeviceEthernet(db, settings.device_ip, port, syncFromOverride)
+      return await attendanceService.syncFromDeviceEthernet(db, settings.device_ip, port, syncFromOverride, resolveActingAdminId(db))
     } catch (err) {
       throw new Error(`Device sync failed: ${String(err)}`)
     }
@@ -398,7 +399,9 @@ export function registerAttendanceHandlers(db: Database.Database): void {
   ipcMain.handle('attendance:purgeLogs', async (_event, data: unknown) => {
     try {
       const input = purgeAttendanceLogsSchema.parse(data)
-      return attendanceService.purgeAttendanceLogs(db, input.dateFrom, input.dateTo, input.source, input.resyncMode)
+      return attendanceService.purgeAttendanceLogs(
+        db, input.dateFrom, input.dateTo, input.source, input.resyncMode, resolveActingAdminId(db),
+      )
     } catch (err) {
       throw new Error(`Failed to purge attendance logs: ${String(err)}`)
     }

@@ -15,6 +15,7 @@ import { StatusBadge } from '@/shared/components/StatusBadge'
 import { useIpcMutation, useIpcQuery } from '@/shared/hooks/useIpcQuery'
 import { useToast } from '@/shared/components/Toast'
 import { DeviceUserMappingPanel } from './DeviceUserMappingPanel'
+import { SyncDiagnostics } from './SyncDiagnostics'
 import type { PayrollSettings, DeviceTestResult, DeviceSyncLog, RecomputeStatusResult } from '@/shared/types/entities'
 import type { SyncFromDeviceInput, RecomputeDeviceStatusesInput, RetypeDeviceLogsInput } from '@/shared/types/inputs'
 
@@ -340,6 +341,8 @@ export function DeviceSettingsPage() {
               )}
             </p>
           )}
+
+          {lastSyncLog && <SyncDiagnostics log={lastSyncLog} />}
 
           <div className="max-w-xs">
             <Input
