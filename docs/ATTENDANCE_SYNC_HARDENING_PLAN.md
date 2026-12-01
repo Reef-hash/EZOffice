@@ -1,6 +1,6 @@
 # Attendance Sync Hardening Plan
 
-Status: **Built, not yet click-verified (2026-12-02)** — plan was written and committed
+Status: **Built and verified in the running app against synthetic data (2026-12-02)** — plan was written and committed
 before any code, per the "document before build" rule (CLAUDE.md §5.6). See §9 for the outcome.
 
 Branch: `feat/attendance-sync-hardening` (from `origin/main` at v0.9.2).
@@ -273,10 +273,24 @@ on the client's PC.
 - A mutation check (breaking the duplicate counter) made the breakdown test fail, so the new tests do
   detect regressions.
 
+### Verified in the running app
+
+Launched the real Electron app (built output, isolated `--user-data-dir`, isolated seeded dev DB — never
+client data) and drove it with Playwright from a scratch folder (nothing added to the repo):
+
+- Login → Attendance → Device Settings: the diagnostics card renders (device total/oldest/newest, skipped by
+  reason, lost-punch warning naming the employee, and the re-sync date). Screenshot inspected.
+- A manual punch dated tomorrow is rejected through the real IPC with the readable message.
+- Deleting a log through the real IPC removes it and produces an audit row that the Audit Log page describes
+  in words; clicking it opens the full JSON snapshot. Screenshot inspected.
+- A bulk purge over a range with **0 rows** moved the sync watermark `null → 2026-11-30T23:59:59` and is
+  audited — a live demonstration of weakness W3 (§2), and now visible instead of silent.
+
 ### NOT verified
 
-- **The app was not launched and clicked through** (Device Settings diagnostics card, Audit Log modal,
-  delete/purge producing audit rows, rejected future date). Needs the standing launch confirmation.
+- Not clicked through the UI buttons for single delete / bulk purge (both were called through the real IPC,
+  which exercises the same service code and actor resolution). The Remember-me session-restore path that
+  feeds `setActingAdminId` via `admin:validateSession` was not exercised.
 - Ingest was not run against a live ZKTeco device — only against synthetic device records. The
   transport (`zkteco-js`) is unchanged.
 - The root cause of the client's missing punches is still **unconfirmed**; this change makes it
